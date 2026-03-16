@@ -7,5 +7,18 @@
   },
   "peerDependencies": {
     "typescript": "^5"
+  },
+  "dependencies": {
+    "@langchain/core": "^1.1.32",
+    "@langchain/groq": "^1.1.5",
+    "@langchain/langgraph": "^1.2.2",
+    "@langchain/tavily": "^1.2.0",
+    "langchain": "^1.2.32",
+    "mathjs": "^15.1.1",
+    "mic": "^2.1.2",
+    "msedge-tts": "^2.0.4",
+    "nodejs-whisper": "^0.2.9",
+    "play-sound": "^1.1.6",
+    "zod": "^4.3.6"
   }
 }

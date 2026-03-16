@@ -1,0 +1,257 @@
+import { MessagesAnnotation, StateGraph } from "@langchain/langgraph";
+import { HumanMessage, SystemMessage, AIMessage } from "@langchain/core/messages";
+import { ChatGroq } from "@langchain/groq";
+import { ToolNode } from "@langchain/langgraph/prebuilt";
+import { TavilySearch } from "@langchain/tavily";
+import { tool } from "@langchain/core/tools";
+import { z } from "zod";
+import readline from "node:readline/promises";
+import fs from "node:fs";
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  💾  PERSISTENT MEMORY  (local JSON, zero cost)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+const HISTORY_FILE = "./chat_history.json";
+const MAX_HISTORY  = 20;
+
+function loadHistory() {
+  if (!fs.existsSync(HISTORY_FILE)) return [];
+  try {
+    return JSON.parse(fs.readFileSync(HISTORY_FILE, "utf-8"))
+      .map((m) =>
+        m.role === "human" ? new HumanMessage(m.content)
+        : m.role === "ai"  ? new AIMessage(m.content)
+        : null
+      )
+      .filter(Boolean);
+  } catch { return []; }
+}
+
+function saveHistory(messages) {
+  const clean = messages
+    .filter(
+      (m) =>
+        (m instanceof HumanMessage || m instanceof AIMessage) &&
+        typeof m.content === "string" &&
+        m.content.trim() !== ""
+    )
+    .slice(-MAX_HISTORY)
+    .map((m) => ({
+      role: m instanceof HumanMessage ? "human" : "ai",
+      content: m.content,
+      at: new Date().toISOString(),
+    }));
+  fs.writeFileSync(HISTORY_FILE, JSON.stringify(clean, null, 2));
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  🔍  SEARCH ENGINES  (Tavily → Serper → DuckDuckGo)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+// Tavily: instantiate once, reuse
+const tavilyClient = new TavilySearch({ maxResults: 3, topic: "general" });
+
+async function tavilySearch(query) {
+  // ✅ FIX: invoke() expects { query } object, NOT a plain string
+  const raw     = await tavilyClient.invoke({ query });
+  const parsed  = typeof raw === "string" ? JSON.parse(raw) : raw;
+  const results = (parsed.results || [])
+    .map((r) => `${r.title}: ${r.content}`)
+    .join("\n\n");
+  if (!results.trim()) throw new Error("No results from Tavily");
+  return results;
+}
+
+async function serperSearch(query) {
+  const res = await fetch("https://google.serper.dev/search", {
+    method: "POST",
+    headers: {
+      "X-API-KEY": process.env.SERPER_API_KEY,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ q: query, num: 3 }),
+  });
+  if (!res.ok) throw new Error(`Serper HTTP ${res.status}`);
+  const data = await res.json();
+  const results = (data.organic || [])
+    .slice(0, 3)
+    .map((r) => `${r.title}: ${r.snippet}`)
+    .join("\n\n");
+  if (!results.trim()) throw new Error("No results from Serper");
+  return results;
+}
+
+async function duckSearch(query) {
+  const url  = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_redirect=1`;
+  const res  = await fetch(url);
+  const data = await res.json();
+  const hits = [
+    data.AbstractText,
+    ...(data.RelatedTopics || []).map((t) => t.Text),
+  ]
+    .filter(Boolean)
+    .slice(0, 3)
+    .join("\n\n");
+  return hits || "No results found.";
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  🛠️  SMART SEARCH TOOL  (Tavily-first, fallback chain)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+const smartSearch = tool(
+  async ({ query }) => {
+    // ① Tavily — best quality (fixed invocation schema)
+    try {
+      const result = await tavilySearch(query);
+      console.log("  🟢 Tavily answered");
+      return result;
+    } catch (e) {
+      console.log(`  🟡 Tavily failed → ${e.message}`);
+    }
+
+    // ② Serper — only if API key present
+    if (process.env.SERPER_API_KEY) {
+      try {
+        const result = await serperSearch(query);
+        console.log("  🔵 Serper answered");
+        return result;
+      } catch (e) {
+        console.log(`  🟡 Serper failed → ${e.message}`);
+      }
+    }
+
+    // ③ DuckDuckGo — free, no key, always available
+    console.log("  ⚪ DuckDuckGo answered (fallback)");
+    return await duckSearch(query);
+  },
+  {
+    name: "web_search",
+    description:
+      "Search the web for REAL-TIME info ONLY: live weather, breaking news, " +
+      "current prices/scores, recent events. " +
+      "DO NOT use for math, greetings, coding help, definitions, or anything timeless.",
+    schema: z.object({
+      query: z.string().describe("Short, specific search query — 3 to 6 words max"),
+    }),
+  }
+);
+
+const tools    = [smartSearch];
+const toolNode = new ToolNode(tools);
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  🧠  LLM + SYSTEM PROMPT
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+const SYSTEM_PROMPT = `You are a smart, concise assistant with full memory of this conversation.
+
+SEARCH RULES — follow strictly to save API credits:
+✅ SEARCH  → live weather, today's news, current prices/scores, events < 6 months old
+❌ NO SEARCH → math, greetings, coding, definitions, history, opinions, anything you already know
+
+RESPONSE RULES:
+- After a search   → clean 2-3 sentence summary. Zero raw JSON, zero URL dumps.
+- Without a search → answer directly and briefly.
+- Reference earlier conversation naturally when relevant.`;
+
+const llm = new ChatGroq({
+  model: "openai/gpt-oss-safeguard-20b",
+  temperature: 0,
+  maxRetries: 2,
+}).bindTools(tools);
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  📊  LANGGRAPH  __start__ → agent ⇄ tools → __end__
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+async function callModel(state) {
+  const response = await llm.invoke([
+    new SystemMessage(SYSTEM_PROMPT),
+    ...state.messages,
+  ]);
+  return { messages: [response] };
+}
+
+function shouldContinue(state) {
+  const last = state.messages[state.messages.length - 1];
+  return last.tool_calls?.length > 0 ? "tools" : "__end__";
+}
+
+const app = new StateGraph(MessagesAnnotation)
+  .addNode("agent", callModel)
+  .addNode("tools", toolNode)
+  .addEdge("__start__", "agent")
+  .addConditionalEdges("agent", shouldContinue)
+  .addEdge("tools", "agent")
+  .compile();
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  🚀  MAIN LOOP
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+async function main() {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+
+  let history = loadHistory();
+
+  console.log("\n╔══════════════════════════════════════╗");
+  console.log("║  🤖  Custom AI Agent  — Sahitya Bot  ║");
+  console.log("╚══════════════════════════════════════╝");
+
+  if (history.length > 0) {
+    console.log(`\n🧠  Restored ${history.length} messages from memory.`);
+  }
+
+  console.log("💡  Commands:  /bye  /clear  /history\n");
+
+  while (true) {
+    const userInput = await rl.question("🧑 YOU: ");
+    const trimmed   = userInput.trim();
+
+    if (!trimmed) continue;
+
+    if (trimmed === "/bye") {
+      console.log("\n👋  Bye! Memory saved. See you next time.\n");
+      break;
+    }
+
+    if (trimmed === "/clear") {
+      history = [];
+      if (fs.existsSync(HISTORY_FILE)) fs.unlinkSync(HISTORY_FILE);
+      console.log("🗑️   Memory wiped.\n");
+      continue;
+    }
+
+    if (trimmed === "/history") {
+      if (history.length === 0) {
+        console.log("📭  No history yet.\n");
+      } else {
+        console.log("\n📜  Chat History:");
+        history.forEach((m, i) => {
+          const role  = m instanceof HumanMessage ? "🧑 YOU" : "🤖  AI";
+          const text  = String(m.content).slice(0, 90);
+          const trail = m.content.length > 90 ? "…" : "";
+          console.log(`  [${i + 1}] ${role}: ${text}${trail}`);
+        });
+        console.log();
+      }
+      continue;
+    }
+
+    history.push(new HumanMessage(trimmed));
+
+    console.log("⏳  Thinking...");
+    const result = await app.invoke({ messages: history });
+    history      = result.messages;
+    saveHistory(history);
+
+    const reply = history[history.length - 1];
+    console.log(`\n🤖 AI: ${reply.content}\n`);
+  }
+
+  rl.close();
+}
+
+main();
